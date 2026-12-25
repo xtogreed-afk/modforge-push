@@ -1,12 +1,5 @@
 #!/usr/bin/env python3
-"""Ищет новые версии Minecraft у загрузчиков и шлёт пуш в тему Firebase «mc_<загрузчик>».
-
-Переменная окружения FIREBASE_SERVICE_ACCOUNT — содержимое ключа сервисного аккаунта (JSON).
-Что уже видели, лежит в state.json рядом. Нужны только Python и openssl.
-  python3 watch.py         обычная проверка
-  python3 watch.py --test  пробный пуш тем, кто включил «Пробные пуши»
-"""
-import base64, json, os, pathlib, re, subprocess, sys, tempfile, time, urllib.parse, urllib.request
+import base64, json, os, pathlib, re, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
 
 STATE = pathlib.Path(__file__).with_name("state.json")
 RELEASE = re.compile(r"^(1\.\d+(\.\d+)?|\d{2}\.\d+(\.\d+)?)$")
@@ -30,7 +23,6 @@ def stable(url):
     return {g["version"] for g in json.loads(http(url)) if g.get("stable")}
 
 
-# Те же источники и правила, что в LiveVersions.kt приложения
 def fabric():
     xml = http("https://maven.fabricmc.net/net/fabricmc/fabric-api/fabric-api/maven-metadata.xml")
     api = {v.split("+", 1)[1] for v in re.findall(r"<version>([^<]+)</version>", xml) if "+" in v}
@@ -80,7 +72,7 @@ def access_token(account):
     claims = {"iss": account["client_email"], "scope": "https://www.googleapis.com/auth/firebase.messaging",
               "aud": account["token_uri"], "iat": now, "exp": now + 3600}
     head = b64(json.dumps({"alg": "RS256", "typ": "JWT"}).encode()) + b"." + b64(json.dumps(claims).encode())
-    with tempfile.NamedTemporaryFile("w") as pem:  # файл доступен только владельцу и удаляется сразу
+    with tempfile.NamedTemporaryFile("w") as pem:
         pem.write(account["private_key"])
         pem.flush()
         sign = subprocess.run(["openssl", "dgst", "-sha256", "-sign", pem.name], input=head, capture_output=True, check=True).stdout
@@ -93,18 +85,40 @@ def sender():
     account = json.loads(os.environ["FIREBASE_SERVICE_ACCOUNT"])
     token = None
 
-    def send(loader, versions):
+    def push(topic, data):
         nonlocal token
         token = token or access_token(account)
-        message = {"message": {"topic": f"mc_{loader}", "data": {"loader": loader, "versions": ",".join(versions)},
+        message = {"message": {"topic": topic, "data": data,
                                "android": {"priority": "HIGH"}}}
         http(f"https://fcm.googleapis.com/v1/projects/{account['project_id']}/messages:send",
              json.dumps(message).encode(), {"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
-    return send
+    return push
+
+
+def versions_sender(push):
+    return lambda loader, versions: push(f"mc_{loader}", {"loader": loader, "versions": ",".join(versions)})
+
+
+def check_app(state, push):
+    url = "https://api.github.com/repos/xtogreed-afk/modforge-releases/releases/latest"
+    auth = {"Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}"} if os.environ.get("GITHUB_TOKEN") else {}
+    try:
+        try:
+            version = json.loads(http(url, headers=auth))["tag_name"].removeprefix("v")
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+            version = ""
+        if "app" in state and version and version != state["app"]:
+            push("app_update", {"app": version})
+        state["app"] = version or state.get("app", "")
+        return False
+    except Exception as e:
+        print(f"app: {type(e).__name__}: {e}", file=sys.stderr)
+        return True
 
 
 def check(state, sources, send):
-    """Обновляет state на месте. Возвращает True, если что-то не получилось."""
     failed = False
     for loader, source in sources.items():
         try:
@@ -115,7 +129,7 @@ def check(state, sources, send):
             if old is not None:
                 new = sorted(now - set(old), key=key, reverse=True)
                 if new:
-                    send(loader, new)  # не отправилось — state не меняется, повторим в следующий раз
+                    send(loader, new)
                     print(f"{loader}: отправлено {new}")
             state[loader] = sorted(now | set(old or []), key=key)
         except Exception as e:
@@ -125,13 +139,15 @@ def check(state, sources, send):
 
 
 def main():
-    send = sender()
+    push = sender()
+    send = versions_sender(push)
     if "--test" in sys.argv:
         send("test", ["пробная"])
         print("пробный пуш отправлен")
         return 0
     state = json.loads(STATE.read_text()) if STATE.exists() else {}
     failed = check(state, SOURCES, send)
+    failed = check_app(state, push) or failed
     STATE.write_text(json.dumps(state, indent=1) + "\n")
     return 1 if failed else 0
 
